@@ -34,7 +34,8 @@ def main():
     async def go():
         provider = Provider(a.provider)
         try:
-            d = Dispatcher(cfg, store, provider, f"http://{a.host}:{a.port}/webhooks/telephony", a.out)
+            d = Dispatcher(cfg, store, provider, f"http://{a.host}:{a.port}/webhooks/telephony", a.out,
+                           worker_id=f"{a.host}:{a.port}")
             await serve(d, a.host, a.port)
         finally:
             await provider.close()

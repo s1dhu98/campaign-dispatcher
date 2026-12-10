@@ -18,7 +18,9 @@ Built in Python with asyncio, FastAPI and SQLite.
 - **Resilient to a hostile provider:** handles transient 503s, ambiguous 504s, duplicated
   webhooks, webhooks that arrive before the API response, and lost webhooks (recovered by
   polling). Webhook signatures are verified with HMAC.
-- **Testable rules.** Scheduling logic is pure functions driven by a fake clock; 50 tests run
+- **Scales out.** Several dispatchers can share one database: claims are atomic and each
+  dispatcher's in-flight calls are protected by a heartbeat lease.
+- **Testable rules.** Scheduling logic is pure functions driven by a fake clock; 53 tests run
   in under a second.
 
 ## Results
@@ -29,6 +31,8 @@ Built in Python with asyncio, FastAPI and SQLite.
 | No injected failures | 0 | 0 | ✅ 200/200 |
 | Failures on | 8 | 0 | ✅ 200/200 |
 | Failures doubled | 14 | 0 | ✅ 200/200 |
+| Failures on, new seed | 10 | 0 | ✅ 200/200 |
+| **Two dispatchers**, one database | 10 | 0 | ✅ 200/200 |
 
 The longest run absorbed 37 ambiguous 504s, 27 lost webhooks and 82 duplicate deliveries.
 Peak concurrency stayed exactly at each tenant's limit.
@@ -72,6 +76,7 @@ cd solution && python -m dispatcher --db dispatcher.db --out final_state.csv
 python tools/compare.py final_state.csv     # diff against the provider's view
 pytest                                      # unit tests
 tools/chaos_run.sh 10                       # random kill -9 + restart (bash)
+tools/chaos_run.sh 10 run2 2                # same, with two dispatchers sharing one database
 ```
 
 ## Project structure
