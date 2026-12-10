@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import time
 from datetime import datetime, timedelta
 
 import pytest
@@ -177,4 +178,17 @@ def test_calls_active_at_restart_are_polled_immediately(tmp_path):
         d2.reconcile(d2.clock.now()); await settle(d2)
         assert d2.store.get_call(rid)["state"] == "ended"
         assert d2.store.pending_count() == 0
+    asyncio.run(go())
+
+
+def test_other_live_dispatchers_dials_are_left_alone(tmp_path):
+    async def go():
+        d, store, p = make(tmp_path, leads=1)
+        rid = store.begin_dial(store.candidates()[0], owner="other")
+        store.heartbeat("other", time.time())
+        d.reconcile(d.clock.now()); await settle(d)
+        assert store.get_call(rid)["state"] == "dialing"          # still theirs, untouched
+        store.heartbeat("other", time.time() - 60)                 # now they look dead
+        d.reconcile(d.clock.now()); await settle(d)
+        assert store.get_call(rid)["state"] == "not_placed"        # resolved by request_id
     asyncio.run(go())

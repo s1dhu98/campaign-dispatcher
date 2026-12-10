@@ -27,6 +27,6 @@ processes. The fix was to `exec` Python in the script, plus a guard so a second 
 if the webhook port is taken. Every run since has had zero violations.
 
 ## How I verified AI-generated code
-- 50 unit tests using a fake clock and a fake provider.
+- 53 unit tests using a fake clock and a fake provider.
 - Full runs against the mock: one clean run and two runs with 8 and 14 random `kill -9`s (one
   with doubled failure injection). All had zero violations and matched `/admin/leads` exactly.

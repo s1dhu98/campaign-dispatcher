@@ -47,10 +47,16 @@ CREATE TABLE IF NOT EXISTS calls (
     disposition   TEXT,
     callback_at   TEXT,
     ended_at      TEXT,
+    owner         TEXT,              -- dispatcher that is placing this call (see workers)
     UNIQUE (campaign_id, lead_id, attempt_no),
     FOREIGN KEY (campaign_id, lead_id) REFERENCES leads(campaign_id, lead_id)
 );
 CREATE INDEX IF NOT EXISTS calls_state ON calls(state);
+
+CREATE TABLE IF NOT EXISTS workers (
+    worker_id   TEXT PRIMARY KEY,   -- one per running dispatcher, e.g. "127.0.0.1:8200"
+    heartbeat   REAL NOT NULL       -- wall-clock time of the last tick
+);
 
 CREATE TABLE IF NOT EXISTS dnd_phones (
     phone   TEXT PRIMARY KEY,
@@ -81,7 +87,7 @@ def request_id_for(campaign_id: str, lead_id: str, attempt_no: int) -> str:
 
 class Store:
     def __init__(self, path: str, retry_policy: dict):
-        self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=False, timeout=30)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
@@ -140,17 +146,45 @@ class Store:
         return self.db.execute("SELECT * FROM calls WHERE request_id=?", (request_id,)).fetchone()
 
     # --- writes ---
-    def begin_dial(self, c: Candidate) -> str:
-        # Records the intent to dial before anything is sent. Returns the request_id.
+    def heartbeat(self, worker_id: str, now: float) -> None:
         with self.tx() as db:
+            db.execute("INSERT INTO workers(worker_id, heartbeat) VALUES (?,?) "
+                       "ON CONFLICT(worker_id) DO UPDATE SET heartbeat=excluded.heartbeat",
+                       (worker_id, now))
+
+    def live_workers(self, now: float, lease_s: float) -> set[str]:
+        return {r[0] for r in self.db.execute(
+            "SELECT worker_id FROM workers WHERE heartbeat >= ?", (now - lease_s,))}
+
+    def begin_dial(self, c: Candidate, owner: str = "local",
+                   tenant_cap: Optional[int] = None) -> Optional[str]:
+        # Claims an attempt slot and records the intent to dial before anything is sent.
+        # Every rule that depends on shared state is re-checked inside the write transaction,
+        # so several dispatchers on one database can never over-commit a tenant or a phone.
+        # Returns the request_id, or None if another dispatcher got there first.
+        with self.tx() as db:
+            lead = db.execute("SELECT state, max_attempts FROM leads WHERE campaign_id=? AND lead_id=?",
+                              (c.campaign_id, c.lead_id)).fetchone()
+            busy = db.execute(
+                "SELECT 1 FROM calls WHERE state IN ('dialing','active') AND "
+                "((campaign_id=? AND lead_id=?) OR phone=?) LIMIT 1",
+                (c.campaign_id, c.lead_id, c.phone)).fetchone()
+            dnd = db.execute("SELECT 1 FROM dnd_phones WHERE phone=?", (c.phone,)).fetchone()
+            active = db.execute("SELECT COUNT(*) FROM calls WHERE tenant_id=? AND "
+                                "state IN ('dialing','active')", (c.tenant_id,)).fetchone()[0]
             n = self.attempts(c.campaign_id, c.lead_id) + 1
+            if (lead["state"] != "pending" or n > lead["max_attempts"] or busy or dnd
+                    or (tenant_cap is not None and active >= tenant_cap)):
+                return None
             rid = request_id_for(c.campaign_id, c.lead_id, n)
             # After a 503 the slot already exists as not_placed: reuse the same request_id.
             db.execute("""
-                INSERT INTO calls(request_id, campaign_id, lead_id, tenant_id, phone, attempt_no, state)
-                VALUES (?,?,?,?,?,?,'dialing')
-                ON CONFLICT(request_id) DO UPDATE SET state='dialing' WHERE state='not_placed'
-            """, (rid, c.campaign_id, c.lead_id, c.tenant_id, c.phone, n))
+                INSERT INTO calls(request_id, campaign_id, lead_id, tenant_id, phone, attempt_no,
+                                  state, owner)
+                VALUES (?,?,?,?,?,?,'dialing',?)
+                ON CONFLICT(request_id) DO UPDATE SET state='dialing', owner=excluded.owner
+                WHERE state='not_placed'
+            """, (rid, c.campaign_id, c.lead_id, c.tenant_id, c.phone, n, owner))
             state = db.execute("SELECT state FROM calls WHERE request_id=?", (rid,)).fetchone()[0]
             if state != "dialing":  # Shouldn't happen, but never risk a re-dial
                 raise RuntimeError(f"attempt slot {rid} is {state}, not dialable")

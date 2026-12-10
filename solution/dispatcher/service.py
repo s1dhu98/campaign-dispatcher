@@ -34,6 +34,10 @@ POLL_EVERY_REAL_S = 0.3
 END_MARGIN = timedelta(0)
 TICK_REAL_S = 0.02
 REJECT_HOLD_REAL_S = 1.0
+# Several dispatchers can share one database. Each one heartbeats; a `dialing` call whose owner
+# has missed heartbeats for LEASE_REAL_S is treated as abandoned and resolved by someone else.
+HEARTBEAT_REAL_S = 0.25
+LEASE_REAL_S = 2.0
 
 
 def event(msg: str, **kw):
@@ -48,7 +52,10 @@ def verify_signature(secret: str, body: bytes, signature: Optional[str]) -> bool
 
 
 class Dispatcher:
-    def __init__(self, cfg: Config, store: Store, provider: Provider, callback_url: str, out_path: str):
+    def __init__(self, cfg: Config, store: Store, provider: Provider, callback_url: str, out_path: str,
+                 worker_id: str = "local"):
+        self.worker_id = worker_id
+        self.last_heartbeat = 0.0
         self.cfg, self.store, self.provider = cfg, store, provider
         self.callback_url, self.out_path = callback_url, out_path
         self.clock: Optional[SimClock] = None
@@ -72,6 +79,9 @@ class Dispatcher:
             if self.store.pending_count() == 0 and not self.store.in_flight_calls():
                 break
             self.schedule(now)
+            if time.time() - self.last_heartbeat > HEARTBEAT_REAL_S:
+                self.last_heartbeat = time.time()
+                self.store.heartbeat(self.worker_id, self.last_heartbeat)
             await asyncio.sleep(TICK_REAL_S)
         # Let in-flight lookups finish before writing the output.
         if self.tasks:
@@ -91,7 +101,9 @@ class Dispatcher:
                  if self.hold.get((c.campaign_id, c.lead_id), 0) <= real]
         for cand in select_dials(cands, now, self.cfg.windows, free, busy_phones,
                                  self.store.dnd_phones(), END_MARGIN):
-            rid = self.store.begin_dial(cand)  # Persisted before the POST
+            rid = self.store.begin_dial(cand, self.worker_id, self.cfg.tenants[cand.tenant_id])
+            if rid is None:  # another dispatcher claimed this lead, slot or phone first
+                continue
             self.tasks[rid] = asyncio.create_task(self._dial(rid, cand))
 
     def reconcile(self, now):
@@ -99,11 +111,15 @@ class Dispatcher:
         #   dialing with no task running  -> interrupted mid-dial; resolve by request_id
         #   active longer than any call   -> webhook late or lost; poll the call
         real = time.time()
+        live = self.store.live_workers(real, LEASE_REAL_S)
         for c in self.store.in_flight_calls():
             rid = c["request_id"]
             if rid in self.tasks:
                 continue
             if c["state"] == "dialing":
+                owner = c["owner"]
+                if owner and owner != self.worker_id and owner in live:
+                    continue  # another live dispatcher is still placing this call
                 self.tasks[rid] = asyncio.create_task(self._resolve(rid))
             elif c["state"] == "active" and c["call_sid"]:
                 created = c["created_at"]
