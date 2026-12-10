@@ -111,3 +111,17 @@ def test_state_survives_reopening_the_database(store, tmp_path):
                           "max_attempts": 3}])         # re-loading fixtures changes nothing
     assert [c["request_id"] for c in reopened.in_flight_calls()] == [rid]
     assert reopened.pending_count() == 3
+
+
+def test_claim_rechecks_shared_state_for_a_second_dispatcher(store):
+    # Two dispatchers pick candidates from the same snapshot; only the first claim may win.
+    a, b = cand(store, "c1", "l1"), cand(store, "c2", "l2")       # same phone, other campaign
+    assert store.begin_dial(a, owner="w1") == "c1:l1:1"
+    assert store.begin_dial(a, owner="w2") is None                 # lead already in flight
+    assert store.begin_dial(b, owner="w2") is None                 # phone already in flight (R3)
+
+
+def test_claim_respects_tenant_cap_across_dispatchers(store):
+    store.begin_dial(cand(store, "c1", "l1"), owner="w1", tenant_cap=1)
+    assert store.begin_dial(cand(store, "c1", "l3"), owner="w2", tenant_cap=1) is None   # R2
+    assert store.begin_dial(cand(store, "c1", "l3"), owner="w2", tenant_cap=2) == "c1:l3:1"
